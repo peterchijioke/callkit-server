@@ -33,9 +33,14 @@ export type AuthResult = boolean | { allowed: boolean; reason?: string };
  * Plug-in interface for server-side SFU orchestration (e.g. mediasoup, LiveKit, Janus).
  */
 export interface SfuServerAdapter {
-  onRoomCreated?(roomId: string): Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+  onRoomCreated?(
+    roomId: string
+  ): Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
   onRoomClosed?(roomId: string): Promise<void> | void;
-  onPeerJoined?(roomId: string, peerId: string): Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+  onPeerJoined?(
+    roomId: string,
+    peerId: string
+  ): Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
   onPeerLeft?(roomId: string, peerId: string): Promise<void> | void;
   onSfuSignal(params: {
     roomId: string;
@@ -57,12 +62,26 @@ export interface SignalingEngineOptions {
   sfu?: SfuServerAdapter;
   /** Maximum participants per room. Omit for unlimited. */
   maxPeersPerRoom?: number;
+  /**
+   * When `false` (default), a second connection cannot hijack an active `peerId` in the same room.
+   * When `true`, the previous connection for that `peerId` is cleanly evicted and closed.
+   */
+  allowPeerIdTakeover?: boolean;
+  /** Maximum length for `roomId` and `peerId`. Defaults to `128`. */
+  maxIdLength?: number;
+  /** Maximum length for `displayName`. Defaults to `128`. */
+  maxDisplayNameLength?: number;
+  /** Server-side error handler for logging unexpected exceptions in hooks/SFU adapters. */
+  onError?: (error: Error, context: { connectionId: string; type?: string }) => void;
   /** Lifecycle hooks */
   onRoomCreated?: (roomId: string) => void;
   onRoomEmpty?: (roomId: string) => void;
   onPeerJoined?: (roomId: string, peer: RemoteParticipantInfo) => void;
   onPeerLeft?: (roomId: string, peerId: string) => void;
 }
+
+const VALID_ID_REGEX = /^[^\s\x00-\x1f\x7f]+$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Transport-agnostic WebRTC signaling & room state engine.
@@ -72,8 +91,13 @@ export class SignalingEngine {
   private rooms = new Map<string, Map<string, RoomPeer>>();
   private connectionToPeer = new Map<string, { roomId: string; peerId: string }>();
   private roomSfuConfigs = new Map<string, Record<string, unknown>>();
+  private readonly maxIdLength: number;
+  private readonly maxDisplayNameLength: number;
 
-  constructor(private readonly options: SignalingEngineOptions = {}) {}
+  constructor(private readonly options: SignalingEngineOptions = {}) {
+    this.maxIdLength = options.maxIdLength ?? 128;
+    this.maxDisplayNameLength = options.maxDisplayNameLength ?? 128;
+  }
 
   getRoomIds(): string[] {
     return Array.from(this.rooms.keys());
@@ -85,41 +109,81 @@ export class SignalingEngine {
     return Array.from(room.values()).map(toParticipantInfo);
   }
 
-  async handleMessage(connection: ClientConnection, message: SignalMessage): Promise<void> {
-    switch (message.type) {
-      case 'ping':
-        connection.send({ type: 'pong', timestamp: message.timestamp ?? Date.now() });
-        return;
-      case 'pong':
-        return;
-      case 'join':
-        await this.handleJoin(connection, message);
-        return;
-      case 'leave':
-        await this.handleLeave(connection);
-        return;
-      case 'offer':
-      case 'answer':
-      case 'ice-candidate':
-        this.relayDirectMessage(connection, message);
-        return;
-      case 'media-state':
-        this.handleMediaState(connection, message);
-        return;
-      case 'sfu-signal':
-        await this.handleSfuSignal(connection, message);
-        return;
-      default:
-        connection.send({
-          type: 'error',
-          code: 'UNSUPPORTED_MESSAGE',
-          message: `Unsupported signal type.`,
-        });
+  async handleMessage(connection: ClientConnection, message: unknown): Promise<void> {
+    if (!isPlainObject(message) || typeof message.type !== 'string') {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_MESSAGE',
+        message: 'Signal message must be a JSON object with a string `type`.',
+      });
+      return;
+    }
+
+    const msg = message as SignalMessage;
+
+    try {
+      switch (msg.type) {
+        case 'ping':
+          connection.send({
+            type: 'pong',
+            timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+          });
+          return;
+        case 'pong':
+          return;
+        case 'join':
+          await this.handleJoin(connection, msg);
+          return;
+        case 'leave':
+          await this.handleLeave(connection);
+          return;
+        case 'offer':
+        case 'answer':
+        case 'ice-candidate':
+          this.relayDirectMessage(connection, msg);
+          return;
+        case 'media-state':
+          this.handleMediaState(connection, msg);
+          return;
+        case 'sfu-signal':
+          await this.handleSfuSignal(connection, msg);
+          return;
+        default:
+          connection.send({
+            type: 'error',
+            code: 'UNSUPPORTED_MESSAGE',
+            message: 'Unsupported signal type.',
+          });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.options.onError?.(error, { connectionId: connection.id, type: msg.type });
+      // Never leak internal stack traces or error details to untrusted clients
+      connection.send({
+        type: 'error',
+        code: 'INTERNAL_ERROR',
+        message: 'An internal server error occurred while processing the signal.',
+      });
     }
   }
 
   async handleDisconnect(connection: ClientConnection): Promise<void> {
-    await this.handleLeave(connection);
+    try {
+      await this.handleLeave(connection);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.options.onError?.(error, { connectionId: connection.id, type: 'disconnect' });
+    }
+  }
+
+  private isValidIdentifier(value: unknown): value is string {
+    return (
+      typeof value === 'string' &&
+      value.length > 0 &&
+      value.length <= this.maxIdLength &&
+      VALID_ID_REGEX.test(value) &&
+      !FORBIDDEN_KEYS.has(value)
+    );
   }
 
   private async handleJoin(
@@ -128,11 +192,41 @@ export class SignalingEngine {
   ): Promise<void> {
     const { roomId, peerId, displayName, metadata, token } = message;
 
-    if (!roomId || !peerId) {
+    if (!this.isValidIdentifier(roomId) || !this.isValidIdentifier(peerId)) {
       connection.send({
         type: 'error',
         code: 'INVALID_JOIN',
-        message: 'Both roomId and peerId are required.',
+        message: `roomId and peerId must be non-empty strings (1-${this.maxIdLength} chars, no whitespace).`,
+      });
+      return;
+    }
+
+    if (
+      displayName !== undefined &&
+      (typeof displayName !== 'string' || displayName.length > this.maxDisplayNameLength)
+    ) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_JOIN',
+        message: `displayName must be a string up to ${this.maxDisplayNameLength} characters.`,
+      });
+      return;
+    }
+
+    if (metadata !== undefined && !isPlainObject(metadata)) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_JOIN',
+        message: 'metadata must be a plain object.',
+      });
+      return;
+    }
+
+    if (token !== undefined && typeof token !== 'string') {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_JOIN',
+        message: 'token must be a string.',
       });
       return;
     }
@@ -160,6 +254,29 @@ export class SignalingEngine {
     }
 
     let room = this.rooms.get(roomId);
+    const existingPeer = room?.get(peerId);
+
+    // Prevent peerId hijacking unless explicitly enabled
+    if (existingPeer && existingPeer.connection.id !== connection.id) {
+      if (!this.options.allowPeerIdTakeover) {
+        connection.send({
+          type: 'error',
+          code: 'PEER_ID_IN_USE',
+          message: `Peer "${peerId}" is already connected in room "${roomId}".`,
+        });
+        return;
+      }
+      // Evict the previous connection cleanly
+      this.connectionToPeer.delete(existingPeer.connection.id);
+      existingPeer.connection.send({
+        type: 'error',
+        code: 'SESSION_REPLACED',
+        message: 'Your session was replaced by a newer connection.',
+      });
+      existingPeer.connection.close?.(4001, 'Session replaced');
+      room?.delete(peerId);
+    }
+
     const isNewRoom = !room;
     if (!room) {
       room = new Map();
@@ -178,6 +295,8 @@ export class SignalingEngine {
     ) {
       if (isNewRoom) {
         this.rooms.delete(roomId);
+        this.roomSfuConfigs.delete(roomId);
+        await this.options.sfu?.onRoomClosed?.(roomId);
       }
       connection.send({
         type: 'error',
@@ -195,7 +314,7 @@ export class SignalingEngine {
       id: peerId,
       roomId,
       displayName,
-      metadata,
+      metadata: metadata ? sanitizeMetadata(metadata) : undefined,
       audioEnabled: true,
       videoEnabled: true,
       connection,
@@ -282,13 +401,44 @@ export class SignalingEngine {
       return;
     }
 
+    if (!this.isValidIdentifier(message.to)) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_SIGNAL',
+        message: 'Target peer ID `to` is invalid.',
+      });
+      return;
+    }
+
+    if (
+      (message.type === 'offer' || message.type === 'answer') &&
+      (!isPlainObject(message.sdp) || typeof message.sdp.type !== 'string')
+    ) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_SIGNAL',
+        message: 'Session description `sdp` is invalid.',
+      });
+      return;
+    }
+
+    if (message.type === 'ice-candidate' && !isPlainObject(message.candidate)) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_SIGNAL',
+        message: 'ICE candidate payload is invalid.',
+      });
+      return;
+    }
+
     const room = this.rooms.get(binding.roomId);
     const target = room?.get(message.to);
     if (!target) return;
 
-    // Enforce authenticated sender ID
+    // Enforce authenticated sender ID & roomId
     target.connection.send({
       ...message,
+      roomId: binding.roomId,
       from: binding.peerId,
     });
   }
@@ -299,6 +449,15 @@ export class SignalingEngine {
   ): void {
     const binding = this.connectionToPeer.get(connection.id);
     if (!binding) return;
+
+    if (typeof message.audioEnabled !== 'boolean' || typeof message.videoEnabled !== 'boolean') {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_SIGNAL',
+        message: 'audioEnabled and videoEnabled must be booleans.',
+      });
+      return;
+    }
 
     const room = this.rooms.get(binding.roomId);
     const peer = room?.get(binding.peerId);
@@ -334,6 +493,15 @@ export class SignalingEngine {
       return;
     }
 
+    if (typeof message.action !== 'string' || message.action.length === 0 || message.action.length > 128) {
+      connection.send({
+        type: 'error',
+        code: 'INVALID_SIGNAL',
+        message: 'SFU signal action must be a non-empty string.',
+      });
+      return;
+    }
+
     if (!this.options.sfu) {
       connection.send({
         type: 'error',
@@ -348,7 +516,7 @@ export class SignalingEngine {
     await this.options.sfu.onSfuSignal({
       roomId,
       from: peerId,
-      to: message.to,
+      to: typeof message.to === 'string' ? message.to : undefined,
       action: message.action,
       payload: message.payload,
       sendToPeer: (targetPeerId, action, payload) => {
@@ -386,6 +554,22 @@ export class SignalingEngine {
       peer.connection.send(message);
     }
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeMetadata(input: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(input)) {
+    if (!FORBIDDEN_KEYS.has(key)) {
+      clean[key] = val;
+    }
+  }
+  return clean;
 }
 
 function toParticipantInfo(peer: RoomPeer): RemoteParticipantInfo {

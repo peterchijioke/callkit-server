@@ -148,6 +148,20 @@ interface SignalingEngineOptions {
     sfu?: SfuServerAdapter;
     /** Maximum participants per room. Omit for unlimited. */
     maxPeersPerRoom?: number;
+    /**
+     * When `false` (default), a second connection cannot hijack an active `peerId` in the same room.
+     * When `true`, the previous connection for that `peerId` is cleanly evicted and closed.
+     */
+    allowPeerIdTakeover?: boolean;
+    /** Maximum length for `roomId` and `peerId`. Defaults to `128`. */
+    maxIdLength?: number;
+    /** Maximum length for `displayName`. Defaults to `128`. */
+    maxDisplayNameLength?: number;
+    /** Server-side error handler for logging unexpected exceptions in hooks/SFU adapters. */
+    onError?: (error: Error, context: {
+        connectionId: string;
+        type?: string;
+    }) => void;
     /** Lifecycle hooks */
     onRoomCreated?: (roomId: string) => void;
     onRoomEmpty?: (roomId: string) => void;
@@ -163,11 +177,14 @@ declare class SignalingEngine {
     private rooms;
     private connectionToPeer;
     private roomSfuConfigs;
+    private readonly maxIdLength;
+    private readonly maxDisplayNameLength;
     constructor(options?: SignalingEngineOptions);
     getRoomIds(): string[];
     getRoomPeers(roomId: string): RemoteParticipantInfo[];
-    handleMessage(connection: ClientConnection, message: SignalMessage): Promise<void>;
+    handleMessage(connection: ClientConnection, message: unknown): Promise<void>;
     handleDisconnect(connection: ClientConnection): Promise<void>;
+    private isValidIdentifier;
     private handleJoin;
     private handleLeave;
     private relayDirectMessage;
@@ -187,10 +204,17 @@ interface WebSocketSignalingServerOptions extends SignalingEngineOptions {
     path?: string;
     /** Optional custom SignalingEngine instance. */
     engine?: SignalingEngine;
+    /** Maximum WebSocket frame size in bytes to prevent memory DoS. Defaults to `65536` (64 KB). */
+    maxPayload?: number;
+    /** Maximum signaling messages per second per connection (`0` to disable). Defaults to `60`. */
+    maxMessagesPerSecond?: number;
+    /** WebSocket protocol ping/pong liveness check interval in ms (`0` to disable). Defaults to `30000`. */
+    heartbeatIntervalMs?: number;
 }
 declare class WebSocketSignalingServer {
     readonly engine: SignalingEngine;
     readonly wss: WebSocketServer;
+    private heartbeatTimer;
     constructor(options?: WebSocketSignalingServerOptions);
     get address(): string | WebSocket.AddressInfo | null;
     close(): Promise<void>;

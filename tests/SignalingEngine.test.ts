@@ -134,6 +134,45 @@ describe('SignalingEngine', () => {
       payload: { codecs: ['opus', 'vp8'] },
     });
   });
+
+  it('prevents peerId hijacking, validates malformed payloads, and handles auth exceptions safely', async () => {
+    const onError = vi.fn();
+    const engine = new SignalingEngine({
+      authenticate: ({ peerId }) => {
+        if (peerId === 'boom') throw new Error('DB secret connection string leaked');
+        return true;
+      },
+      onError,
+    });
+
+    const alice1 = createMockConn('c1');
+    const aliceHijack = createMockConn('c2');
+
+    await engine.handleMessage(alice1, { type: 'join', roomId: 'r1', peerId: 'alice' });
+    await engine.handleMessage(aliceHijack, { type: 'join', roomId: 'r1', peerId: 'alice' });
+
+    expect(aliceHijack.messages[0]).toMatchObject({
+      type: 'error',
+      code: 'PEER_ID_IN_USE',
+    });
+
+    // Rejects forbidden prototype keys & invalid messages
+    await engine.handleMessage(aliceHijack, { type: 'join', roomId: '__proto__', peerId: 'x' });
+    expect(aliceHijack.messages[1]).toMatchObject({
+      type: 'error',
+      code: 'INVALID_JOIN',
+    });
+
+    // Does not leak internal error message to clients
+    const boomConn = createMockConn('c3');
+    await engine.handleMessage(boomConn, { type: 'join', roomId: 'r1', peerId: 'boom' });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(boomConn.messages[0]).toMatchObject({
+      type: 'error',
+      code: 'INTERNAL_ERROR',
+    });
+    expect(JSON.stringify(boomConn.messages[0])).not.toContain('DB secret');
+  });
 });
 
 describe('WebSocketSignalingServer', () => {
