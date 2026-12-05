@@ -1,0 +1,55 @@
+{
+  "name": "@peterchijioke/callkit-server",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/peterchijioke/callkit-server.git"
+  },
+  "homepage": "https://github.com/peterchijioke/callkit-server#readme",
+  "bugs": {
+    "url": "https://github.com/peterchijioke/callkit-server/issues"
+  },
+  "author": "Peter Chukwu",
+  "description": "Standalone, transport-agnostic and WebSocket WebRTC signaling & room management backend with SFU orchestration hooks.",
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+  },
+  "keywords": [
+    "webrtc",
+    "signaling-server",
+    "sfu",
+    "websocket",
+    "video-call",
+    "callkit"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
