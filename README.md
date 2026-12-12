@@ -2,6 +2,8 @@
 
 Standalone Node.js / TypeScript WebRTC signaling and room management backend with built-in WebSocket support, authentication hooks, dynamic ICE/TURN server provisioning, and first-class SFU orchestration hooks.
 
+> **Live Demo:** Try a real-time WebRTC call powered by this server at **[packages-site.vercel.app/demo/callkit](https://packages-site.vercel.app/demo/callkit)** (Docker/Render reference backend: [`callkit-backend`](https://github.com/peterchijioke/callkit-backend)).
+
 ## Companion Packages
 
 | Package | Purpose |
