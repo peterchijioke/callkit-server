@@ -38,6 +38,9 @@ var SignalingEngine = class {
   rooms = /* @__PURE__ */ new Map();
   connectionToPeer = /* @__PURE__ */ new Map();
   roomSfuConfigs = /* @__PURE__ */ new Map();
+  /** Serializes async operations per connection so `join`, signals, and `disconnect` never race. */
+  connectionQueues = /* @__PURE__ */ new Map();
+  disconnectedConnections = /* @__PURE__ */ new Set();
   maxIdLength;
   maxDisplayNameLength;
   getRoomIds() {
@@ -48,7 +51,17 @@ var SignalingEngine = class {
     if (!room) return [];
     return Array.from(room.values()).map(toParticipantInfo);
   }
-  async handleMessage(connection, message) {
+  handleMessage(connection, message) {
+    if (this.disconnectedConnections.has(connection.id)) {
+      return Promise.resolve();
+    }
+    return this.enqueueForConnection(
+      connection.id,
+      () => this.processMessage(connection, message)
+    );
+  }
+  async processMessage(connection, message) {
+    if (this.disconnectedConnections.has(connection.id)) return;
     if (!isPlainObject(message) || typeof message.type !== "string") {
       connection.send({
         type: "error",
@@ -102,13 +115,30 @@ var SignalingEngine = class {
       });
     }
   }
-  async handleDisconnect(connection) {
-    try {
-      await this.handleLeave(connection);
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.options.onError?.(error, { connectionId: connection.id, type: "disconnect" });
-    }
+  handleDisconnect(connection) {
+    this.disconnectedConnections.add(connection.id);
+    return this.enqueueForConnection(connection.id, async () => {
+      try {
+        await this.handleLeave(connection);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.options.onError?.(error, { connectionId: connection.id, type: "disconnect" });
+      } finally {
+        this.disconnectedConnections.delete(connection.id);
+      }
+    });
+  }
+  enqueueForConnection(connectionId, task) {
+    const prev = this.connectionQueues.get(connectionId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tracked = run.catch(() => {
+    }).finally(() => {
+      if (this.connectionQueues.get(connectionId) === tracked) {
+        this.connectionQueues.delete(connectionId);
+      }
+    });
+    this.connectionQueues.set(connectionId, tracked);
+    return run;
   }
   isValidIdentifier(value) {
     return typeof value === "string" && value.length > 0 && value.length <= this.maxIdLength && VALID_ID_REGEX.test(value) && !FORBIDDEN_KEYS.has(value);
@@ -155,6 +185,7 @@ var SignalingEngine = class {
         displayName,
         metadata
       });
+      if (this.disconnectedConnections.has(connection.id)) return;
       const allowed = typeof result === "boolean" ? result : result.allowed;
       if (!allowed) {
         const reason = typeof result === "object" && result.reason ? result.reason : "Authentication failed.";
@@ -164,7 +195,10 @@ var SignalingEngine = class {
     }
     if (this.connectionToPeer.has(connection.id)) {
       await this.handleLeave(connection);
+      if (this.disconnectedConnections.has(connection.id)) return;
     }
+    const iceServers = this.options.getIceServers ? await this.options.getIceServers(roomId, peerId) : void 0;
+    if (this.disconnectedConnections.has(connection.id)) return;
     let room = this.rooms.get(roomId);
     const existingPeer = room?.get(peerId);
     if (existingPeer && existingPeer.connection.id !== connection.id) {
@@ -177,30 +211,24 @@ var SignalingEngine = class {
         return;
       }
       this.connectionToPeer.delete(existingPeer.connection.id);
+      room?.delete(peerId);
       existingPeer.connection.send({
         type: "error",
         code: "SESSION_REPLACED",
         message: "Your session was replaced by a newer connection."
       });
       existingPeer.connection.close?.(4001, "Session replaced");
-      room?.delete(peerId);
-    }
-    const isNewRoom = !room;
-    if (!room) {
-      room = /* @__PURE__ */ new Map();
-      this.rooms.set(roomId, room);
-      const sfuRoomCfg = await this.options.sfu?.onRoomCreated?.(roomId);
-      if (sfuRoomCfg) {
-        this.roomSfuConfigs.set(roomId, sfuRoomCfg);
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      this.options.onPeerLeft?.(roomId, peerId);
+      if (this.disconnectedConnections.has(connection.id)) {
+        await this.cleanupRoomIfEmpty(roomId);
+        return;
       }
-      this.options.onRoomCreated?.(roomId);
+      room = this.rooms.get(roomId);
     }
-    if (this.options.maxPeersPerRoom !== void 0 && !room.has(peerId) && room.size >= this.options.maxPeersPerRoom) {
-      if (isNewRoom) {
-        this.rooms.delete(roomId);
-        this.roomSfuConfigs.delete(roomId);
-        await this.options.sfu?.onRoomClosed?.(roomId);
-      }
+    const currentSize = room ? room.size : 0;
+    const isReplacingSelf = Boolean(room?.has(peerId));
+    if (this.options.maxPeersPerRoom !== void 0 && !isReplacingSelf && currentSize >= this.options.maxPeersPerRoom) {
       connection.send({
         type: "error",
         code: "ROOM_FULL",
@@ -208,7 +236,66 @@ var SignalingEngine = class {
       });
       return;
     }
-    const existingParticipants = Array.from(room.values()).filter((p) => p.id !== peerId).map(toParticipantInfo);
+    const isNewRoom = !room;
+    if (!room) {
+      room = /* @__PURE__ */ new Map();
+      this.rooms.set(roomId, room);
+      try {
+        const sfuRoomCfg = await this.options.sfu?.onRoomCreated?.(roomId);
+        if (sfuRoomCfg) {
+          this.roomSfuConfigs.set(roomId, sfuRoomCfg);
+        }
+      } catch (err) {
+        if (room.size === 0) {
+          this.rooms.delete(roomId);
+          this.roomSfuConfigs.delete(roomId);
+        }
+        throw err;
+      }
+      if (this.disconnectedConnections.has(connection.id)) {
+        await this.cleanupRoomIfEmpty(roomId);
+        return;
+      }
+      this.options.onRoomCreated?.(roomId);
+    }
+    let peerSfuCfg;
+    try {
+      peerSfuCfg = await this.options.sfu?.onPeerJoined?.(roomId, peerId);
+    } catch (err) {
+      if (isNewRoom) {
+        await this.cleanupRoomIfEmpty(roomId);
+      }
+      throw err;
+    }
+    if (this.disconnectedConnections.has(connection.id)) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      await this.cleanupRoomIfEmpty(roomId);
+      return;
+    }
+    const activeRoom = this.rooms.get(roomId) ?? room;
+    if (!this.rooms.has(roomId)) {
+      this.rooms.set(roomId, activeRoom);
+    }
+    const racedPeer = activeRoom.get(peerId);
+    if (racedPeer && racedPeer.connection.id !== connection.id && !this.options.allowPeerIdTakeover) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      connection.send({
+        type: "error",
+        code: "PEER_ID_IN_USE",
+        message: `Peer "${peerId}" is already connected in room "${roomId}".`
+      });
+      return;
+    }
+    if (this.options.maxPeersPerRoom !== void 0 && !activeRoom.has(peerId) && activeRoom.size >= this.options.maxPeersPerRoom) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      connection.send({
+        type: "error",
+        code: "ROOM_FULL",
+        message: `Room "${roomId}" has reached capacity (${this.options.maxPeersPerRoom}).`
+      });
+      return;
+    }
+    const existingParticipants = Array.from(activeRoom.values()).filter((p) => p.id !== peerId).map(toParticipantInfo);
     const peer = {
       id: peerId,
       roomId,
@@ -218,10 +305,8 @@ var SignalingEngine = class {
       videoEnabled: true,
       connection
     };
-    room.set(peerId, peer);
+    activeRoom.set(peerId, peer);
     this.connectionToPeer.set(connection.id, { roomId, peerId });
-    const iceServers = this.options.getIceServers ? await this.options.getIceServers(roomId, peerId) : void 0;
-    const peerSfuCfg = await this.options.sfu?.onPeerJoined?.(roomId, peerId);
     const mergedSfuConfig = this.roomSfuConfigs.has(roomId) || peerSfuCfg ? { ...this.roomSfuConfigs.get(roomId) ?? {}, ...peerSfuCfg ?? {} } : void 0;
     connection.send({
       type: "joined",
@@ -261,12 +346,15 @@ var SignalingEngine = class {
       });
       this.options.onPeerLeft?.(roomId, peerId);
     }
-    if (room.size === 0) {
-      this.rooms.delete(roomId);
-      this.roomSfuConfigs.delete(roomId);
-      await this.options.sfu?.onRoomClosed?.(roomId);
-      this.options.onRoomEmpty?.(roomId);
-    }
+    await this.cleanupRoomIfEmpty(roomId);
+  }
+  async cleanupRoomIfEmpty(roomId) {
+    const room = this.rooms.get(roomId);
+    if (!room || room.size > 0) return;
+    this.rooms.delete(roomId);
+    this.roomSfuConfigs.delete(roomId);
+    await this.options.sfu?.onRoomClosed?.(roomId);
+    this.options.onRoomEmpty?.(roomId);
   }
   relayDirectMessage(connection, message) {
     const binding = this.connectionToPeer.get(connection.id);
@@ -412,10 +500,18 @@ function isPlainObject(value) {
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
-function sanitizeMetadata(input) {
+function sanitizeMetadata(input, depth = 0) {
+  if (depth > 8) return {};
   const clean = {};
   for (const [key, val] of Object.entries(input)) {
-    if (!FORBIDDEN_KEYS.has(key)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    if (isPlainObject(val)) {
+      clean[key] = sanitizeMetadata(val, depth + 1);
+    } else if (Array.isArray(val)) {
+      clean[key] = val.map(
+        (item) => isPlainObject(item) ? sanitizeMetadata(item, depth + 1) : item
+      );
+    } else {
       clean[key] = val;
     }
   }
@@ -493,11 +589,13 @@ var WebSocketSignalingServer = class {
           }
           messageCount += 1;
           if (messageCount > maxMessagesPerSecond) {
-            connection.send({
-              type: "error",
-              code: "RATE_LIMITED",
-              message: "Too many signaling messages. Please slow down."
-            });
+            if (messageCount === maxMessagesPerSecond + 1) {
+              connection.send({
+                type: "error",
+                code: "RATE_LIMITED",
+                message: "Too many signaling messages. Please slow down."
+              });
+            }
             return;
           }
         }

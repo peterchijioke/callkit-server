@@ -177,16 +177,22 @@ declare class SignalingEngine {
     private rooms;
     private connectionToPeer;
     private roomSfuConfigs;
+    /** Serializes async operations per connection so `join`, signals, and `disconnect` never race. */
+    private connectionQueues;
+    private disconnectedConnections;
     private readonly maxIdLength;
     private readonly maxDisplayNameLength;
     constructor(options?: SignalingEngineOptions);
     getRoomIds(): string[];
     getRoomPeers(roomId: string): RemoteParticipantInfo[];
     handleMessage(connection: ClientConnection, message: unknown): Promise<void>;
+    private processMessage;
     handleDisconnect(connection: ClientConnection): Promise<void>;
+    private enqueueForConnection;
     private isValidIdentifier;
     private handleJoin;
     private handleLeave;
+    private cleanupRoomIfEmpty;
     private relayDirectMessage;
     private handleMediaState;
     private handleSfuSignal;
