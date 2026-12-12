@@ -91,6 +91,9 @@ export class SignalingEngine {
   private rooms = new Map<string, Map<string, RoomPeer>>();
   private connectionToPeer = new Map<string, { roomId: string; peerId: string }>();
   private roomSfuConfigs = new Map<string, Record<string, unknown>>();
+  /** Serializes async operations per connection so `join`, signals, and `disconnect` never race. */
+  private connectionQueues = new Map<string, Promise<void>>();
+  private disconnectedConnections = new Set<string>();
   private readonly maxIdLength: number;
   private readonly maxDisplayNameLength: number;
 
@@ -109,7 +112,18 @@ export class SignalingEngine {
     return Array.from(room.values()).map(toParticipantInfo);
   }
 
-  async handleMessage(connection: ClientConnection, message: unknown): Promise<void> {
+  handleMessage(connection: ClientConnection, message: unknown): Promise<void> {
+    if (this.disconnectedConnections.has(connection.id)) {
+      return Promise.resolve();
+    }
+    return this.enqueueForConnection(connection.id, () =>
+      this.processMessage(connection, message)
+    );
+  }
+
+  private async processMessage(connection: ClientConnection, message: unknown): Promise<void> {
+    if (this.disconnectedConnections.has(connection.id)) return;
+
     if (!isPlainObject(message) || typeof message.type !== 'string') {
       connection.send({
         type: 'error',
@@ -167,13 +181,30 @@ export class SignalingEngine {
     }
   }
 
-  async handleDisconnect(connection: ClientConnection): Promise<void> {
-    try {
-      await this.handleLeave(connection);
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.options.onError?.(error, { connectionId: connection.id, type: 'disconnect' });
-    }
+  handleDisconnect(connection: ClientConnection): Promise<void> {
+    this.disconnectedConnections.add(connection.id);
+    return this.enqueueForConnection(connection.id, async () => {
+      try {
+        await this.handleLeave(connection);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.options.onError?.(error, { connectionId: connection.id, type: 'disconnect' });
+      } finally {
+        this.disconnectedConnections.delete(connection.id);
+      }
+    });
+  }
+
+  private enqueueForConnection(connectionId: string, task: () => Promise<void>): Promise<void> {
+    const prev = this.connectionQueues.get(connectionId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tracked = run.catch(() => {}).finally(() => {
+      if (this.connectionQueues.get(connectionId) === tracked) {
+        this.connectionQueues.delete(connectionId);
+      }
+    });
+    this.connectionQueues.set(connectionId, tracked);
+    return run;
   }
 
   private isValidIdentifier(value: unknown): value is string {
@@ -239,6 +270,7 @@ export class SignalingEngine {
         displayName,
         metadata,
       });
+      if (this.disconnectedConnections.has(connection.id)) return;
       const allowed = typeof result === 'boolean' ? result : result.allowed;
       if (!allowed) {
         const reason =
@@ -251,7 +283,14 @@ export class SignalingEngine {
     // If this connection was already in another room, remove it first.
     if (this.connectionToPeer.has(connection.id)) {
       await this.handleLeave(connection);
+      if (this.disconnectedConnections.has(connection.id)) return;
     }
+
+    // Fetch ICE servers before mutating room state so failures or disconnects leave no ghost peer.
+    const iceServers = this.options.getIceServers
+      ? await this.options.getIceServers(roomId, peerId)
+      : undefined;
+    if (this.disconnectedConnections.has(connection.id)) return;
 
     let room = this.rooms.get(roomId);
     const existingPeer = room?.get(peerId);
@@ -268,36 +307,30 @@ export class SignalingEngine {
       }
       // Evict the previous connection cleanly
       this.connectionToPeer.delete(existingPeer.connection.id);
+      room?.delete(peerId);
       existingPeer.connection.send({
         type: 'error',
         code: 'SESSION_REPLACED',
         message: 'Your session was replaced by a newer connection.',
       });
       existingPeer.connection.close?.(4001, 'Session replaced');
-      room?.delete(peerId);
-    }
-
-    const isNewRoom = !room;
-    if (!room) {
-      room = new Map();
-      this.rooms.set(roomId, room);
-      const sfuRoomCfg = await this.options.sfu?.onRoomCreated?.(roomId);
-      if (sfuRoomCfg) {
-        this.roomSfuConfigs.set(roomId, sfuRoomCfg);
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      this.options.onPeerLeft?.(roomId, peerId);
+      if (this.disconnectedConnections.has(connection.id)) {
+        await this.cleanupRoomIfEmpty(roomId);
+        return;
       }
-      this.options.onRoomCreated?.(roomId);
+      // Re-fetch room reference in case another disconnect cleaned it up during await
+      room = this.rooms.get(roomId);
     }
 
+    const currentSize = room ? room.size : 0;
+    const isReplacingSelf = Boolean(room?.has(peerId));
     if (
       this.options.maxPeersPerRoom !== undefined &&
-      !room.has(peerId) &&
-      room.size >= this.options.maxPeersPerRoom
+      !isReplacingSelf &&
+      currentSize >= this.options.maxPeersPerRoom
     ) {
-      if (isNewRoom) {
-        this.rooms.delete(roomId);
-        this.roomSfuConfigs.delete(roomId);
-        await this.options.sfu?.onRoomClosed?.(roomId);
-      }
       connection.send({
         type: 'error',
         code: 'ROOM_FULL',
@@ -306,7 +339,75 @@ export class SignalingEngine {
       return;
     }
 
-    const existingParticipants = Array.from(room.values())
+    const isNewRoom = !room;
+    if (!room) {
+      room = new Map();
+      this.rooms.set(roomId, room);
+      try {
+        const sfuRoomCfg = await this.options.sfu?.onRoomCreated?.(roomId);
+        if (sfuRoomCfg) {
+          this.roomSfuConfigs.set(roomId, sfuRoomCfg);
+        }
+      } catch (err) {
+        if (room.size === 0) {
+          this.rooms.delete(roomId);
+          this.roomSfuConfigs.delete(roomId);
+        }
+        throw err;
+      }
+      if (this.disconnectedConnections.has(connection.id)) {
+        await this.cleanupRoomIfEmpty(roomId);
+        return;
+      }
+      this.options.onRoomCreated?.(roomId);
+    }
+
+    let peerSfuCfg: Record<string, unknown> | void;
+    try {
+      peerSfuCfg = await this.options.sfu?.onPeerJoined?.(roomId, peerId);
+    } catch (err) {
+      if (isNewRoom) {
+        await this.cleanupRoomIfEmpty(roomId);
+      }
+      throw err;
+    }
+
+    if (this.disconnectedConnections.has(connection.id)) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      await this.cleanupRoomIfEmpty(roomId);
+      return;
+    }
+
+    // Re-check room capacity and peerId uniqueness after async SFU hooks
+    const activeRoom = this.rooms.get(roomId) ?? room;
+    if (!this.rooms.has(roomId)) {
+      this.rooms.set(roomId, activeRoom);
+    }
+    const racedPeer = activeRoom.get(peerId);
+    if (racedPeer && racedPeer.connection.id !== connection.id && !this.options.allowPeerIdTakeover) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      connection.send({
+        type: 'error',
+        code: 'PEER_ID_IN_USE',
+        message: `Peer "${peerId}" is already connected in room "${roomId}".`,
+      });
+      return;
+    }
+    if (
+      this.options.maxPeersPerRoom !== undefined &&
+      !activeRoom.has(peerId) &&
+      activeRoom.size >= this.options.maxPeersPerRoom
+    ) {
+      await this.options.sfu?.onPeerLeft?.(roomId, peerId);
+      connection.send({
+        type: 'error',
+        code: 'ROOM_FULL',
+        message: `Room "${roomId}" has reached capacity (${this.options.maxPeersPerRoom}).`,
+      });
+      return;
+    }
+
+    const existingParticipants = Array.from(activeRoom.values())
       .filter((p) => p.id !== peerId)
       .map(toParticipantInfo);
 
@@ -320,14 +421,9 @@ export class SignalingEngine {
       connection,
     };
 
-    room.set(peerId, peer);
+    activeRoom.set(peerId, peer);
     this.connectionToPeer.set(connection.id, { roomId, peerId });
 
-    const iceServers = this.options.getIceServers
-      ? await this.options.getIceServers(roomId, peerId)
-      : undefined;
-
-    const peerSfuCfg = await this.options.sfu?.onPeerJoined?.(roomId, peerId);
     const mergedSfuConfig =
       this.roomSfuConfigs.has(roomId) || peerSfuCfg
         ? { ...(this.roomSfuConfigs.get(roomId) ?? {}), ...(peerSfuCfg ?? {}) }
@@ -379,12 +475,16 @@ export class SignalingEngine {
       this.options.onPeerLeft?.(roomId, peerId);
     }
 
-    if (room.size === 0) {
-      this.rooms.delete(roomId);
-      this.roomSfuConfigs.delete(roomId);
-      await this.options.sfu?.onRoomClosed?.(roomId);
-      this.options.onRoomEmpty?.(roomId);
-    }
+    await this.cleanupRoomIfEmpty(roomId);
+  }
+
+  private async cleanupRoomIfEmpty(roomId: string): Promise<void> {
+    const room = this.rooms.get(roomId);
+    if (!room || room.size > 0) return;
+    this.rooms.delete(roomId);
+    this.roomSfuConfigs.delete(roomId);
+    await this.options.sfu?.onRoomClosed?.(roomId);
+    this.options.onRoomEmpty?.(roomId);
   }
 
   private relayDirectMessage(
@@ -562,10 +662,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function sanitizeMetadata(input: Record<string, unknown>): Record<string, unknown> {
+function sanitizeMetadata(
+  input: Record<string, unknown>,
+  depth = 0
+): Record<string, unknown> {
+  if (depth > 8) return {};
   const clean: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(input)) {
-    if (!FORBIDDEN_KEYS.has(key)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    if (isPlainObject(val)) {
+      clean[key] = sanitizeMetadata(val, depth + 1);
+    } else if (Array.isArray(val)) {
+      clean[key] = val.map((item) =>
+        isPlainObject(item) ? sanitizeMetadata(item, depth + 1) : item
+      );
+    } else {
       clean[key] = val;
     }
   }

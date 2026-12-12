@@ -100,11 +100,13 @@ export class WebSocketSignalingServer {
           }
           messageCount += 1;
           if (messageCount > maxMessagesPerSecond) {
-            connection.send({
-              type: 'error',
-              code: 'RATE_LIMITED',
-              message: 'Too many signaling messages. Please slow down.',
-            });
+            if (messageCount === maxMessagesPerSecond + 1) {
+              connection.send({
+                type: 'error',
+                code: 'RATE_LIMITED',
+                message: 'Too many signaling messages. Please slow down.',
+              });
+            }
             return;
           }
         }

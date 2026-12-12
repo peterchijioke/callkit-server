@@ -173,6 +173,103 @@ describe('SignalingEngine', () => {
     });
     expect(JSON.stringify(boomConn.messages[0])).not.toContain('DB secret');
   });
+
+  it('serializes per-connection messages and prevents ghost peers on disconnect during async join', async () => {
+    let resolveAuth!: (ok: boolean) => void;
+    const engine = new SignalingEngine({
+      authenticate: () => new Promise<boolean>((r) => (resolveAuth = r)),
+    });
+
+    const alice = createMockConn('c-alice');
+    const joinP = engine.handleMessage(alice, { type: 'join', roomId: 'r-async', peerId: 'alice' });
+    const mediaP = engine.handleMessage(alice, {
+      type: 'media-state',
+      roomId: 'r-async',
+      peerId: 'alice',
+      audioEnabled: false,
+      videoEnabled: true,
+    });
+
+    await Promise.resolve();
+    resolveAuth(true);
+    await Promise.all([joinP, mediaP]);
+
+    expect(engine.getRoomPeers('r-async')).toMatchObject([
+      { id: 'alice', audioEnabled: false, videoEnabled: true },
+    ]);
+
+    // Disconnect while authenticate is still pending: should leave no zombie peer
+    let resolveBobAuth!: (ok: boolean) => void;
+    const engine2 = new SignalingEngine({
+      authenticate: () => new Promise<boolean>((r) => (resolveBobAuth = r)),
+    });
+    const bob = createMockConn('c-bob');
+    const bobJoin = engine2.handleMessage(bob, { type: 'join', roomId: 'r-ghost', peerId: 'bob' });
+    await Promise.resolve();
+    const bobDisconnect = engine2.handleDisconnect(bob);
+    resolveBobAuth(true);
+    await Promise.all([bobJoin, bobDisconnect]);
+
+    expect(engine2.getRoomIds()).toEqual([]);
+    expect(engine2.getRoomPeers('r-ghost')).toEqual([]);
+  });
+
+  it('leaves no ghost peer or empty room when getIceServers or sfu.onPeerJoined throws', async () => {
+    const onError = vi.fn();
+    const onRoomClosed = vi.fn();
+    const engine = new SignalingEngine({
+      onError,
+      sfu: {
+        onRoomCreated: () => ({ region: 'us' }),
+        onRoomClosed,
+        onPeerJoined: () => {
+          throw new Error('SFU worker crashed');
+        },
+        onSfuSignal: () => {},
+      },
+    });
+
+    const c = createMockConn('c1');
+    await engine.handleMessage(c, { type: 'join', roomId: 'r-fail', peerId: 'alice' });
+
+    expect(c.messages[0]).toMatchObject({ type: 'error', code: 'INTERNAL_ERROR' });
+    expect(engine.getRoomIds()).toEqual([]);
+    expect(onRoomClosed).toHaveBeenCalledWith('r-fail');
+  });
+
+  it('cleans up SFU state on peerId takeover and sanitizes nested metadata', async () => {
+    const events: string[] = [];
+    const engine = new SignalingEngine({
+      allowPeerIdTakeover: true,
+      sfu: {
+        onPeerJoined: (_roomId, peerId) => {
+          events.push(`sfu-join:${peerId}`);
+        },
+        onPeerLeft: (_roomId, peerId) => {
+          events.push(`sfu-leave:${peerId}`);
+        },
+        onSfuSignal: () => {},
+      },
+    });
+
+    const c1 = createMockConn('c1');
+    const c2 = createMockConn('c2');
+    c1.close = vi.fn();
+
+    await engine.handleMessage(c1, { type: 'join', roomId: 'r1', peerId: 'alice' });
+    await engine.handleMessage(c2, {
+      type: 'join',
+      roomId: 'r1',
+      peerId: 'alice',
+      metadata: JSON.parse('{"role":"host","nested":{"__proto__":{"polluted":true},"ok":1}}'),
+    });
+
+    expect(c1.close).toHaveBeenCalledWith(4001, 'Session replaced');
+    expect(events).toEqual(['sfu-join:alice', 'sfu-leave:alice', 'sfu-join:alice']);
+    const peer = engine.getRoomPeers('r1')[0];
+    expect(peer.metadata).toEqual({ role: 'host', nested: { ok: 1 } });
+    expect(Object.prototype.hasOwnProperty.call(peer.metadata?.nested, '__proto__')).toBe(false);
+  });
 });
 
 describe('WebSocketSignalingServer', () => {
