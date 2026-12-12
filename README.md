@@ -111,6 +111,9 @@ Extends all `SignalingEngineOptions`, plus:
 | `server` | `http.Server \| https.Server` | Existing Node HTTP/HTTPS server to attach upgrades to. |
 | `path` | `string` | WebSocket endpoint path (e.g. `'/ws'`). |
 | `engine` | `SignalingEngine` | Optional pre-created `SignalingEngine` instance. |
+| `maxPayload` | `number` | Maximum WebSocket frame size in bytes (DoS guard). Defaults to `65536` (64 KB). |
+| `maxMessagesPerSecond` | `number` | Per-connection signaling rate limit (`0` to disable). Defaults to `60`. |
+| `heartbeatIntervalMs` | `number` | WebSocket protocol ping/pong liveness check interval in ms (`0` to disable). Defaults to `30000`. |
 
 #### Methods & Properties
 
@@ -133,6 +136,10 @@ Transport-agnostic room registry, presence manager, P2P SDP/ICE relay, and SFU s
 | `getIceServers` | `(roomId, peerId) => IceServerConfig[] \| Promise<IceServerConfig[]>` | Dynamically provides STUN/TURN servers in the `joined` response. |
 | `sfu` | `SfuServerAdapter` | Server-side SFU adapter for handling `sfu-signal` frames (mediasoup, LiveKit, Janus). |
 | `maxPeersPerRoom` | `number` | Optional room capacity limit. Sends `ROOM_FULL` error when exceeded. |
+| `allowPeerIdTakeover` | `boolean` | When `false` (default), rejects duplicate `peerId` joins with `PEER_ID_IN_USE`. When `true`, cleanly evicts the previous connection (`SESSION_REPLACED`). |
+| `maxIdLength` | `number` | Maximum length for `roomId` and `peerId`. Defaults to `128`. |
+| `maxDisplayNameLength` | `number` | Maximum length for `displayName`. Defaults to `128`. |
+| `onError` | `(error, context) => void` | Server-side error handler for unexpected exceptions in auth/SFU hooks (internal errors are never leaked to clients). |
 | `onRoomCreated` | `(roomId: string) => void` | Fired when the first peer creates a room. |
 | `onRoomEmpty` | `(roomId: string) => void` | Fired when the last peer leaves and the room is cleaned up. |
 | `onPeerJoined` | `(roomId: string, peer: RemoteParticipantInfo) => void` | Fired after a peer successfully joins a room. |
@@ -142,7 +149,7 @@ Transport-agnostic room registry, presence manager, P2P SDP/ICE relay, and SFU s
 
 | Method | Description |
 | --- | --- |
-| `handleMessage(connection, message): Promise<void>` | Processes an incoming `SignalMessage` (`join`, `leave`, `offer`, `answer`, `ice-candidate`, `media-state`, `sfu-signal`, `ping`). |
+| `handleMessage(connection, message): Promise<void>` | Validates and processes an incoming `SignalMessage` (`join`, `leave`, `offer`, `answer`, `ice-candidate`, `media-state`, `sfu-signal`, `ping`) serialized per connection. |
 | `handleDisconnect(connection): Promise<void>` | Removes the peer from its room, notifies remaining peers with `peer-left`, and cleans up empty rooms. |
 | `getRoomIds(): string[]` | Returns all currently active room IDs. |
 | `getRoomPeers(roomId: string): RemoteParticipantInfo[]` | Returns all participants currently in a room. |
